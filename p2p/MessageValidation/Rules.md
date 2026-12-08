@@ -94,7 +94,7 @@ var (
 	ErrDKGMessage                              = Error{text: "DKG messages are not supported", reject: true}
 
 	ErrUnknownQBFTMessageType              = Error{text: "unknown QBFT message type", reject: true}
-	ErrRoundTooHigh                        = Error{text: "round is too high for this role", reject: true}
+	ErrRoundTooHigh                        = Error{text: "round is too high for this role"}
 	ErrDecidedWithSameSigners              = Error{text: "decided with the same signers as sent before"}
 	ErrPrepareOrCommitWithFullData         = Error{text: "prepare or commit with full data", reject: true}
 	ErrFullDataNotInConsensusMessage       = Error{text: "full data in message different than consensus", reject: true}
@@ -149,6 +149,12 @@ const (
 	MessageSignatureSize                     = 256
 	SyncCommitteeSize                        = 512
 	MaxSignaturesInSyncCommitteeContribution = 13
+)
+
+const (
+	ClockErrorTolerance = 50 * time.Millisecond // clock error expected between nodes
+	EarlyMessageMargin  = time.Second            // on top of ClockErrorTolerance, before a message's window opens
+	LateMessageMargin   = 3 * time.Second        // on top of ClockErrorTolerance, after a message's deadline
 )
 
 type MessageValidation struct {
@@ -738,9 +744,9 @@ func (mv *MessageValidation) ValidateQBFTLogic(peerID peer.ID, signedSSVMessage 
 | Already advanced slot     | ErrSlotAlreadyAdvanced        | Ignore         | (Non-committee roles) Signer already advanced to later slot.                                                                                                                                         |
 | Invalid role for consensus  | ErrUnexpectedConsensusMessage | Reject         | SSVMessage.MsgID.Role must not be ValidatorRegistration or VoluntaryExit.                                                                                                                            |
 | No beacon duty            | ErrNoDuty                     | Ignore         | If Proposal or Sync committee contribution duty, check if duty exists with beacon node.                                                                                                              |
-| Slot not in time for role | ErrEarlySlotMessage or ErrLateSlotMessage              | Ignore         | Current time must be between duty's starting time and<br> +34 (committee and aggregator) or +3 (else) slots.                                                                                         |
+| Slot not in time for role | ErrEarlySlotMessage or ErrLateSlotMessage              | Ignore         | Must arrive from `slot_start(Height) - ClockErrorTolerance - EarlyMessageMargin` to `slot_start(Height + TTL) + LateMessageMargin + ClockErrorTolerance`,<br> with a TTL of 34 slots (committee and aggregator) or 3 (else). |
 | Too many duties per epoch | ErrTooManyDutiesPerEpoch      | Ignore         | If role is either aggregator, voluntary exit and validator registration,<br> it's allowed 2 duties per epoch. Else if committee,<br> 2*V (if no validator is doing sync committee).<br> Else accept. |
-| Valid round for role      | ErrRoundTooHigh               | Reject         | For committee and aggregation, round can go up to 12. For the proposer, it can go up to 2. Else, it can go up to 6.                                                                                  |
+| Valid round for role      | ErrRoundTooHigh               | Ignore         | For committee and aggregation, round can go up to 12. For the proposer, it can go up to 2. Else, it can go up to 6.<br> Ignored, as older nodes still send and relay proposer rounds 3 to 6.         |
 
 
 ```go
@@ -797,7 +803,7 @@ func (mv *MessageValidation) ValidateQBFTMessageByDutyLogic(peerID peer.ID, sign
 	// Rule: current slot(height) must be between duty's starting slot and:
 	// - duty's starting slot + 34 (committee and aggregation)
 	// - duty's starting slot + 3 (other types)
-	if err != mv.ValidDutySlot(peerID, phase0.Slot(qbftMessage.Height), signedSSVMessage.SSVMessage.MsgID.GetRoleType()); err != nil {
+	if err := mv.ValidDutySlot(peerID, phase0.Slot(qbftMessage.Height), signedSSVMessage.SSVMessage.MsgID.GetRoleType()); err != nil {
 		// Err should be ErrEarlySlotMessage or ErrLateSlotMessage
 		return err
 	}
@@ -855,7 +861,7 @@ func (mv *MessageValidation) ValidBeaconDuty() error {
 | No PartialSignatureMessage                 | ErrNoPartialSignatureMessages | Reject | Message must have at least one PartialSignatureMessage. |
 | Wrong BLS Signature Size                   | ErrWrongBLSSignatureSize      | Reject | $\forall i$ PartialSignatureMessages.Message[i].Signature must have the correct length. |
 | Inconsistent signer                        | ErrInconsistentSigners        | Reject | $\forall i$ PartialSignatureMessages.Message[i].Signer must be the same as the<br> SignedSSVMessage.OperatorIDs[0]. |
-| Validator's index mismatch                 | ErrValidatorIndexMismatch     | Ignore | $\forall i$ PartialSignatureMessages.Message[i].ValidatorIndex must belong to SSVMessage.SenderID(). |
+| Validator's index mismatch                 | ErrValidatorIndexMismatch     | Ignore | $\forall i$ PartialSignatureMessages.Message[i].ValidatorIndex must belong to SSVMessage.SenderID().<br> Checked once every other rule has passed for all entries, since only this one depends on the receiver's view of the registry. |
 
 ```go
 
@@ -926,8 +932,7 @@ func (mv *MessageValidation) ValidatePartialSignatureMessageSemantics(peerID pee
 		return ErrNoPartialSignatureMessages
 	}
 
-	// Rules from the Gloas fork section. They precede the per-entry rules below, so that a packet mixing
-	// validator indices is rejected whatever its entry order.
+	// Rules from the Gloas fork section
 	if err := mv.ValidateGloasPartialSignatureSemantics(signedSSVMessage, &partialSignatureMessages); err != nil {
 		return err
 	}
@@ -941,7 +946,11 @@ func (mv *MessageValidation) ValidatePartialSignatureMessageSemantics(peerID pee
 		if psigMsg.Signer != signer {
 			return ErrInconsistentSigners
 		}
-		// Rule: Validator index must match with validatorPK or one of CommitteeID's validators
+	}
+
+	// Rule: Validator index must match with validatorPK or one of CommitteeID's validators. Checked after the rules
+	// that read only the packet, so a malformed packet gets the same verdict whatever its entry order.
+	for _, psigMsg := range partialSignatureMessages.Messages {
 		if !mv.ValidatorIndexBelongsToCommittee(psigMsg.ValidatorIndex, signedSSVMessage.SSVMessage.MsgID) {
 			return ErrValidatorIndexMismatch
 		}
@@ -958,7 +967,7 @@ func (mv *MessageValidation) ValidatePartialSignatureMessageSemantics(peerID pee
 | Already advanced slot        | ErrSlotAlreadyAdvanced   | Ignore         | (Non-committee roles) Signer already advanced to later slot.                                                                                                                                         |
 | No beacon duty               | ErrNoDuty                | Ignore         | If Proposal or Sync committee contribution duty, check if duty exists with beacon node.                                                                                                              |
 | Invalid signature type count | ErrInvalidPartialSignatureTypeCount or ErrPartialSignatureAlreadyReceived | Reject or Ignore | It allows only:<br> 1 PostConsensusPartialSig, for Committee duty,<br> 1 RandaoPartialSig and 1 PostConsensusPartialSig for Proposer,<br> 1 SelectionProofPartialSig and 1 PostConsensusPartialSig for Aggregator,<br> 1 SelectionProofPartialSig and 1 PostConsensusPartialSig for Sync committee contribution,<br> 1 ValidatorRegistrationPartialSig for Validator Registration,<br> 1 VoluntaryExitPartialSig for Voluntary Exit.<br> Only a repeat from the peer that delivered the first copy is rejected. One relayed by a different peer is ignored, as that peer can't know the first copy already reached us. |
-| Slot not in time for role    | ErrEarlySlotMessage or ErrLateSlotMessage         | Ignore         | Current time must be between duty's starting time and<br> +34 (committee and aggregator) or +3 (else) slots.                                                                                         |
+| Slot not in time for role    | ErrEarlySlotMessage or ErrLateSlotMessage         | Ignore         | Must arrive from `slot_start(Slot) - ClockErrorTolerance - EarlyMessageMargin` to `slot_start(Slot + TTL) + LateMessageMargin + ClockErrorTolerance`,<br> with a TTL of 34 slots (committee and aggregator) or 3 (else).<br> Validator registration and voluntary exit have no lateness bound. |
 | Too many duties per epoch    | ErrTooManyDutiesPerEpoch | Ignore         | If role is either aggregator, voluntary exit and validator registration,<br> it's allowed 2 duties per epoch. Else if committee,<br> 2*V (if no validator is doing sync committee).<br> Else accept. |
 | Too many partial signatures  | ErrTooManyPartialSignatureMessages                | Reject         | For the committee role, it's allowed $min(2*V, V + $ SYNC_COMMITTEE_SIZE $)$ <br> where $V$ is the number of committee's validators.<br> For sync committee contribution, it's allowed 13.<br> Else, only 1.  |
 | Triple validator index       | ErrTripleValidatorIndexInPartialSignatures                | Reject         | For the committee role, a validator index can't be associated with more than 2 signatures. |
@@ -1035,6 +1044,7 @@ func (mv *MessageValidation) ValidatePartialSigMessagesByDutyLogic(peerID peer.I
 	// Rule: current slot must be between duty's starting slot and:
 	// - duty's starting slot + 34 (committee and aggregation)
 	// - duty's starting slot + 3 (other duties)
+	// - no bound (validator registration and voluntary exit)
 	if err := mv.ValidDutySlot(peerID, partialSignatureMessages.Slot, signedSSVMessage.SSVMessage.MsgID.GetRoleType()); err != nil {
 		// Err should be ErrEarlySlotMessage or ErrLateSlotMessage
 		return err
@@ -1119,7 +1129,7 @@ A validator's preferences are emitted ahead of its proposal slot, anywhere in th
 | Unknown type (modified)                             | ErrInvalidPartialSignatureType      | Reject         | PTCAttesterPartialSig, ProposerPreferencesPartialSig and RequestAuthPartialSig become known types. |
 | Wrong type for role (modified)                      | ErrPartialSignatureTypeRoleMismatch | Reject         | Adds:<br> PTCAttesterPartialSig for PTCAttester,<br> ProposerPreferencesPartialSig or RequestAuthPartialSig for ProposerPreferences. |
 | Too many signatures for a validator role (modified) | ErrTooManyPartialSignatureMessages  | Reject         | For validator roles other than sync committee contribution, a packet carries one PartialSignatureMessage, except:<br> 1 to 8 for RequestAuthPartialSig,<br> up to 2 for a Proposer PostConsensusPartialSig at a Gloas slot (the block root and, on the self-build path, the execution-payload envelope root).<br> This replaces the "Else, only 1" clause of the duty-logic Too many partial signatures row: checking the count here rejects an over-long packet before a duty-logic budget can ignore it. Which roots the entries carry is checked by the duty runner, not here. |
-| Inconsistent validator index (new)                  | ErrInconsistentValidatorIndex       | Reject         | For every validator role, at every slot, $\forall i$ PartialSignatureMessages.Message[i].ValidatorIndex must be the same. It is checked over all entries before Validator's index mismatch, so a mixed packet is rejected whatever its entry order. Reject is safe here because this check reads only the packet, while Validator's index mismatch reads the receiver's view of the registry, which can lag an honest sender's. |
+| Inconsistent validator index (new)                  | ErrInconsistentValidatorIndex       | Reject         | For every validator role, at every slot, $\forall i$ PartialSignatureMessages.Message[i].ValidatorIndex must be the same. It runs over all entries before Validator's index mismatch, so a mixed packet is rejected whatever its entry order. Reject is safe here, as this check reads only the packet. |
 
 #### Partial Signatures: Duty Logic
 
@@ -1131,8 +1141,8 @@ A validator's preferences are emitted ahead of its proposal slot, anywhere in th
 | Invalid signature type count (modified) | ErrInvalidPartialSignatureTypeCount or ErrPartialSignatureAlreadyReceived | Reject or Ignore | Adds 1 PTCAttesterPartialSig for PTCAttester. As for every type, only the same peer's repeat is rejected. ProposerPreferencesPartialSig and RequestAuthPartialSig are budgeted by distinct signing root instead (next two rows). |
 | Preference root budget (new)            | ErrSigningRootNotNew or ErrSigningRootBudgetExceeded                      | Ignore           | ProposerPreferencesPartialSig allows up to 4 distinct signing roots per (`MsgID`, signer, `Slot`), so that a preference can be re-emitted when its inputs change, e.g. after a `dependent_root` reorg. A message is ignored when its root was already recorded, whichever peer relays it, or when its root is new but 4 are already recorded. The root is recorded only when the message is accepted. |
 | Request-auth root budget (new)          | ErrSigningRootNotNew or ErrSigningRootBudgetExceeded                      | Ignore           | RequestAuthPartialSig allows up to 8 distinct signing roots per (`MsgID`, signer, `Slot`), and a root repeated within one packet counts once. A packet is ignored when it adds no new root, or when the recorded roots plus its new roots exceed 8. A packet that mixes recorded and new roots is accepted, and all of its new roots are recorded together. The two budgets are tracked separately. |
-| Slot not in time for role (modified)    | ErrEarlySlotMessage or ErrLateSlotMessage                                 | Ignore           | PTCAttester keeps the existing +3 slots.<br> ProposerPreferences is accepted from the start of epoch `epoch(Slot) - MIN_SEED_LOOKAHEAD`, when the proposer becomes known: it is early if it arrives more than the clock tolerance before that, and late once it arrives after `slot_start(Slot + 2)` plus the late-message margin. |
-| Too many duties per epoch (modified)    | ErrTooManyDutiesPerEpoch                                                  | Ignore           | PTCAttester: 2 per epoch (a validator sits on one beacon committee per epoch, plus a reorg margin).<br> ProposerPreferences: `SLOTS_PER_EPOCH` per epoch (at most one proposal per slot).<br> Both are counted over the epoch of `Slot`. RequestAuthPartialSig rides the preference duty's slots and adds none. |
+| Slot not in time for role (modified)    | ErrEarlySlotMessage or ErrLateSlotMessage                                 | Ignore           | PTCAttester has a TTL of 3 slots.<br> ProposerPreferences must arrive from `epoch_start(epoch(Slot) - MIN_SEED_LOOKAHEAD) - ClockErrorTolerance - EarlyMessageMargin`, as the proposer becomes known at that epoch's start, to `slot_start(Slot + 2) + LateMessageMargin + ClockErrorTolerance`. |
+| Too many duties per epoch (modified)    | ErrTooManyDutiesPerEpoch                                                  | Ignore           | PTCAttester: 2 per epoch (a validator sits on one beacon committee per epoch, plus a reorg margin).<br> ProposerPreferences: `SLOTS_PER_EPOCH` per epoch (at most one proposal per slot).<br> Both count distinct duty slots per (`MsgID`, signer, epoch of `Slot`), recorded only when a message is accepted. RequestAuthPartialSig rides the preference duty's slots and adds none. |
 
 #### Duty views
 
@@ -1146,13 +1156,33 @@ The ssv node applies this tolerance only to PTCAttester and ProposerPreferences,
 
 The state behind these rules (recorded signing roots, duty counts) must be kept while any message it gates is still acceptable. For a message slot `S`, that is from `S`'s earliest acceptable arrival through its lateness deadline, with the edges of Slot not in time for role.
 
-For ProposerPreferences, that window runs from the clock tolerance before the start of epoch `epoch(S) - MIN_SEED_LOOKAHEAD` until `slot_start(S + 2)` plus the late-message margin. Acceptable slots then span up to three consecutive epochs, so duty counts must be kept for each of them.
+For ProposerPreferences, that window runs from `epoch_start(epoch(S) - MIN_SEED_LOOKAHEAD) - ClockErrorTolerance - EarlyMessageMargin` to `slot_start(S + 2) + LateMessageMargin + ClockErrorTolerance`. Acceptable slots then span up to three consecutive epochs, so duty counts must be kept for each of them.
 
 Evicting live state early re-opens the budgets above: a recorded root would be accepted and forwarded again as a new one.
 
 #### Code
 
 ```go
+
+// This section modifies these existing functions:
+// - ValidRole: RolePTCAttester and RoleProposerPreferences are known roles.
+// - RoundBelongToAllowedSpread: takes Height and receivedAt instead of peerID. It computes SIP-105's estimatedRound
+//   with the head start of Height's fork, accepts max(1, estimated - 2) <= Round <= estimated + 1, and skips the
+//   proposer.
+// - ValidRoleForConsensus: false for RolePTCAttester and RoleProposerPreferences.
+// - ValidPartialSignatureType: PTCAttesterPartialSig, ProposerPreferencesPartialSig and RequestAuthPartialSig are
+//   known types.
+// - ExpectedPartialSignatureTypeForRole: PTCAttesterPartialSig for RolePTCAttester, ProposerPreferencesPartialSig or
+//   RequestAuthPartialSig for RoleProposerPreferences.
+// - MessageFromOldSlot: RoleProposerPreferences is exempt.
+// - ValidBeaconDuty: checks only once FreshDutiesKnown, like the duty checks in ValidateGloasPartialSigDutyLogic.
+// - ValidPartialSigMessageCount: 1 PTCAttesterPartialSig for RolePTCAttester. ProposerPreferencesPartialSig and
+//   RequestAuthPartialSig are budgeted by ValidDistinctRootBudget instead.
+// - ValidDutySlot: a TTL of 3 slots for RolePTCAttester. RoleProposerPreferences must arrive from
+//   epoch_start(epoch(Slot) - MinSeedLookahead) - ClockErrorTolerance - EarlyMessageMargin to
+//   slot_start(Slot + 2) + LateMessageMargin + ClockErrorTolerance.
+// - ValidNumberOfDutiesPerEpoch: 2 for RolePTCAttester and SLOTS_PER_EPOCH for RoleProposerPreferences, counting
+//   distinct duty slots per (MsgID, signer, epoch of Slot).
 
 const (
 	MinSeedLookahead                    = 1 // MIN_SEED_LOOKAHEAD
@@ -1215,16 +1245,7 @@ func (mv *MessageValidation) ValidateGloasPartialSignatureSemantics(signedSSVMes
 }
 
 // ValidateGloasPartialSigDutyLogic holds this section's rules for ValidatePartialSigMessagesByDutyLogic, which calls it
-// after ValidBeaconDuty. The section also modifies these existing rules:
-// - MessageFromOldSlot: RoleProposerPreferences is exempt.
-// - ValidBeaconDuty: like the duty checks below, it checks only once FreshDutiesKnown.
-// - ValidPartialSigMessageCount: 1 PTCAttesterPartialSig for RolePTCAttester. ProposerPreferencesPartialSig and
-//   RequestAuthPartialSig are budgeted by ValidDistinctRootBudget instead.
-// - ValidDutySlot: RolePTCAttester keeps the +3 slots. RoleProposerPreferences is early if it arrives more than the
-//   clock tolerance before the start of epoch epoch(Slot) - MinSeedLookahead, and late after slot_start(Slot + 2)
-//   plus the late-message margin.
-// - ValidNumberOfDutiesPerEpoch: 2 for RolePTCAttester, SLOTS_PER_EPOCH for RoleProposerPreferences, counted over
-//   the epoch of Slot.
+// after ValidBeaconDuty.
 func (mv *MessageValidation) ValidateGloasPartialSigDutyLogic(signedSSVMessage *types.SignedSSVMessage, partialSignatureMessages *types.PartialSignatureMessages) error {
 	msgID := signedSSVMessage.SSVMessage.MsgID
 	role := msgID.GetRoleType()
